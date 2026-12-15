@@ -130,11 +130,11 @@ func (s *networkSession) inspect() error {
 			if r.Table != nil && fmt.Sprint(r.Table) != "main" && fmt.Sprint(r.Table) != "254" {
 				continue
 			}
-			if r.Scope == "link" && r.Gateway == "" && r.Dst != "" && r.Dst != "default" && r.Dev != "lo" && (r.Type == "" || r.Type == "unicast") {
-				f.connected = appendUnique(f.connected, r.Dst)
-			}
-			// IPv6 connected routes do not carry scope=link in iproute2 JSON.
-			if flag == "-6" && r.Gateway == "" && r.Dev != "lo" && r.Dev != "" && r.Dst != "default" && r.Dst != "" && (r.Type == "" || r.Type == "unicast") {
+			// Numeric iproute2 output uses 253 for link and 1 for unicast.
+			// Connected IPv6 routes can omit scope.
+			connected := r.Scope == "link" || r.Scope == "253" || flag == "-6"
+			unicast := r.Type == "" || r.Type == "unicast" || r.Type == "1"
+			if connected && unicast && r.Gateway == "" && r.Dev != "lo" && r.Dev != "" && r.Dst != "" && r.Dst != "default" {
 				f.connected = appendUnique(f.connected, r.Dst)
 			}
 		}

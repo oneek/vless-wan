@@ -299,6 +299,10 @@ func TestPolicyRoutingIntegration(t *testing.T) {
 	if err := s.activate(); err != nil {
 		t.Fatal(err)
 	}
+	out, err := runIP("-4", "route", "get", "192.0.2.1")
+	if err != nil || !strings.Contains(string(out), "dev real0") {
+		t.Fatalf("connected route: %s %v", out, err)
+	}
 	for dst, c := range existing {
 		if err := exchange(c); err != nil {
 			t.Fatalf("existing %s: %v", dst, err)
