@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"strconv"
@@ -46,9 +47,11 @@ type routeInfo struct {
 	Table   any    `json:"table"`
 }
 type familyState struct {
-	flag      string
-	addresses []string
-	connected []string
+	flag          string
+	addresses     []string
+	connected     []string
+	vpnPref       int
+	policySources []string
 }
 type networkSession struct {
 	o        options
@@ -92,28 +95,49 @@ func (s *networkSession) inspect() error {
 	}
 	usedTables := map[string]bool{}
 	for _, flag := range []string{"-4", "-6"} {
+		f := familyState{flag: flag, vpnPref: 32765}
 		var rules []map[string]any
-		if err := s.readJSON(&rules, "-j", flag, "rule", "show"); err != nil {
+		if err := s.readJSON(&rules, "-N", "-j", flag, "rule", "show"); err != nil {
 			return err
 		}
 		local, main := false, false
 		for _, r := range rules {
 			pref, ok := r["priority"].(float64)
-			table, _ := r["table"].(string)
-			standard := ok && (pref == 0 && table == "local" || pref == 32766 && table == "main" || pref == 32767 && table == "default")
-			for key := range r {
-				if key != "priority" && key != "src" && key != "table" && key != "protocol" {
-					standard = false
+			table := fmt.Sprint(r["table"])
+			usedTables[table] = true
+			standard := ok && (pref == 0 && table == "255" || pref == 32766 && table == "254" || pref == 32767 && table == "253")
+			src, _ := r["src"].(string)
+			if standard && (src == "all" || src == "") && onlyRuleFields(r, false) {
+				local = local || pref == 0
+				main = main || pref == 32766
+				continue
+			}
+			// Keep source-based routing (e.g. Kubernetes) in its original
+			// order. Jump over our rules for those sources, even when the
+			// referenced table is currently empty.
+			id, err := strconv.ParseUint(table, 10, 32)
+			if !ok || pref <= ruleBase || pref >= 32766 || err != nil || id == 0 || (id >= 253 && id <= 255) || !onlyRuleFields(r, true) {
+				return fmt.Errorf("unsupported existing %s policy rule at priority %v (table %s)", flag, r["priority"], table)
+			}
+			addr, err := netip.ParseAddr(src)
+			if err != nil || addr.Is4() != (flag == "-4") {
+				return fmt.Errorf("unsupported %s policy source %q at priority %v", flag, src, pref)
+			}
+			prefix := netip.PrefixFrom(addr, addr.BitLen())
+			if length, exists := r["srclen"]; exists {
+				prefix, err = netip.ParsePrefix(fmt.Sprintf("%s/%v", src, length))
+				if err != nil {
+					return fmt.Errorf("invalid %s policy source: %w", flag, err)
 				}
+				prefix = prefix.Masked()
 			}
-			if src, ok := r["src"]; ok && src != "all" {
-				standard = false
+			if prefix.Addr().IsUnspecified() || prefix.Contains(netip.MustParseAddr("172.19.0.1")) || prefix.Contains(netip.MustParseAddr("fdfe:dcba:9876::1")) {
+				return fmt.Errorf("existing %s source rule %s conflicts with tunnel routing", flag, prefix)
 			}
-			if !standard {
-				return fmt.Errorf("unsupported existing %s policy routing; stop other VPNs and remove stale vless-wan rules before starting", flag)
+			f.policySources = appendUnique(f.policySources, prefix.String())
+			if int(pref) <= f.vpnPref {
+				f.vpnPref = int(pref) - 1
 			}
-			local = local || pref == 0
-			main = main || pref == 32766
 		}
 		if !local || !main {
 			return fmt.Errorf("%s requires the standard local and main policy rules", flag)
@@ -122,7 +146,7 @@ func (s *networkSession) inspect() error {
 		if err := s.readJSON(&routes, "-N", "-j", flag, "route", "show", "table", "all"); err != nil {
 			return err
 		}
-		f := familyState{flag: flag}
+
 		for _, r := range routes {
 			if r.Table != nil {
 				usedTables[fmt.Sprint(r.Table)] = true
@@ -160,6 +184,15 @@ func (s *networkSession) inspect() error {
 				f.addresses = appendUnique(f.addresses, fmt.Sprintf("%s/%d", ip, bits))
 			}
 		}
+		count := len(f.policySources) + 1 + len(f.addresses)
+		for _, cidr := range s.o.excludeRoutes {
+			if strings.Contains(cidr, ":") == (flag == "-6") {
+				count++
+			}
+		}
+		if ruleBase+count > f.vpnPref {
+			return fmt.Errorf("insufficient free %s policy priorities before %d", flag, f.vpnPref+1)
+		}
 		s.families = append(s.families, f)
 	}
 	for table := 20000; table < 20100; table++ {
@@ -172,6 +205,21 @@ func (s *networkSession) inspect() error {
 		return errors.New("no free VPN routing table in range 20000..20099")
 	}
 	return nil
+}
+
+func onlyRuleFields(r map[string]any, source bool) bool {
+	for k := range r {
+		switch k {
+		case "priority", "src", "table", "protocol":
+		case "srclen":
+			if !source {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func contains(values []string, value string) bool {
@@ -272,10 +320,15 @@ func (s *networkSession) activate() error {
 		rule := func(selectors ...string) error {
 			args := []string{f.flag, "rule", "add", "pref", strconv.Itoa(pref)}
 			pref++
-			if pref >= 32765 {
+			if pref > f.vpnPref {
 				return errors.New("too many bypass policy rules")
 			}
 			return s.add(append(args, selectors...)...)
+		}
+		for _, src := range f.policySources {
+			if err := rule("from", src, "goto", strconv.Itoa(f.vpnPref+1)); err != nil {
+				return err
+			}
 		}
 		if err := rule("fwmark", fmt.Sprintf("0x%x/0xffffffff", bypassMark), "lookup", "main"); err != nil {
 			return err
@@ -292,12 +345,12 @@ func (s *networkSession) activate() error {
 				}
 			}
 		}
-		fmt.Fprintf(os.Stderr, "vless-wan: %s policy table %s, bypass priorities %d..%d, VPN priority 32765\n", f.flag, s.table, ruleBase, pref-1)
+		fmt.Fprintf(os.Stderr, "vless-wan: %s policy table %s, bypass priorities %d..%d, VPN priority %d\n", f.flag, s.table, ruleBase, pref-1, f.vpnPref)
 
 	}
 	for _, f := range s.families {
 		// iif lo restricts this rule to locally originated traffic, not forwarding.
-		if err := s.add(f.flag, "rule", "add", "pref", "32765", "iif", "lo", "lookup", s.table); err != nil {
+		if err := s.add(f.flag, "rule", "add", "pref", strconv.Itoa(f.vpnPref), "iif", "lo", "lookup", s.table); err != nil {
 			return err
 		}
 	}

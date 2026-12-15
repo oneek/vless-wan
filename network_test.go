@@ -24,7 +24,7 @@ func TestNetworkInspection(t *testing.T) {
 				command := strings.Join(args, " ")
 				switch {
 				case strings.Contains(command, "rule show"):
-					rules := `[{"priority":0,"src":"all","table":"local"},{"priority":32766,"src":"all","table":"main"}]`
+					rules := `[{"priority":0,"src":"all","table":"255"},{"priority":32766,"src":"all","table":"254"}]`
 					if custom {
 						rules = `[{"priority":100,"src":"all","table":"other"}]`
 					}
@@ -279,6 +279,8 @@ func TestPolicyRoutingIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	ip("-4", "rule", "add", "pref", "32765", "from", "10.244.0.0/24", "lookup", "77")
+	originalRules, _ := runIP("-4", "rule", "show")
 	before4, _ := runIP("-j", "-4", "route", "show", "table", "main")
 	before6, _ := runIP("-j", "-6", "route", "show", "table", "main")
 	s, err := prepareNetwork(options{all: true, tun: "vpn0", excludeRoutes: listFlag{"198.51.100.11/32"}}, runIP)
@@ -299,10 +301,21 @@ func TestPolicyRoutingIntegration(t *testing.T) {
 	if err := s.activate(); err != nil {
 		t.Fatal(err)
 	}
+	if s.families[0].vpnPref != 32764 || s.families[1].vpnPref != 32765 {
+		t.Fatal("unexpected VPN priorities")
+	}
 	out, err := runIP("-4", "route", "get", "192.0.2.1")
 	if err != nil || !strings.Contains(string(out), "dev real0") {
 		t.Fatalf("connected route: %s %v", out, err)
 	}
+	ip("addr", "add", "10.244.0.1/24", "dev", "real0")
+	ip("route", "add", "table", "77", "default", "dev", "real0")
+	out, err = runIP("-4", "route", "get", "198.51.100.10", "from", "10.244.0.1")
+	if err != nil || !strings.Contains(string(out), "table 77") {
+		t.Fatalf("source policy: %s %v", out, err)
+	}
+	ip("route", "del", "table", "77", "default", "dev", "real0")
+	ip("addr", "del", "10.244.0.1/24", "dev", "real0")
 	for dst, c := range existing {
 		if err := exchange(c); err != nil {
 			t.Fatalf("existing %s: %v", dst, err)
@@ -355,6 +368,10 @@ func TestPolicyRoutingIntegration(t *testing.T) {
 		t.Fatal("main routing table changed")
 	}
 	s.cleanup()
+	restoredRules, err := runIP("-4", "rule", "show")
+	if err != nil || string(originalRules) != string(restoredRules) {
+		t.Fatalf("rules changed: %s", restoredRules)
+	}
 	if len(s.undo) != 0 {
 		t.Fatal("incomplete cleanup")
 	}

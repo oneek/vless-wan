@@ -141,14 +141,19 @@ ip -6 rule show
 ```
 
 This version supports one instance per network namespace, standard Linux policy
-rules, and stable host addresses/uplinks. Existing custom policy rules cause an
-error before routing is changed. Restart after host address or uplink changes.
+rules, and stable host addresses/uplinks. Simple source-based lookups into
+custom tables (for example Kubernetes pod subnets) at priorities 10001–32765
+keep their original routing, even with 0/0. The wrapper rejects conflicting
+sources, insufficient priority space and unsupported policy selectors.
+Restart after host address or uplink changes.
 Forwarded traffic from containers or other machines is not routed into the VPN.
 This is not a kill switch: stopping the VPN restores ordinary outgoing routing.
 
 The wrapper selects an unused table in `20000..20099`. It logs each family's
-bypass priority range (starting at `10000`) and uses priority `32765` for VPN
-selection. Rules are removed before Xray stops, including on partial startup
+bypass priority range (starting at `10000`) and the VPN priority.
+The VPN rule uses the free priority immediately before the first custom
+source rule, or 32765 when there are no custom rules.
+Rules are removed before Xray stops, including on partial startup
 failure. Only the new TUN interface's reverse-path filtering is adjusted; global
 network sysctls are unchanged.
 
@@ -163,8 +168,8 @@ With no wrapper or Xray instance still running, inspect `ip -4 rule show` and
 starting with the VPN selection rule:
 
 ```sh
-sudo ip -4 rule del pref 32765
-sudo ip -6 rule del pref 32765
+sudo ip -4 rule del pref VPN_PRIORITY_V4 iif lo lookup TABLE_ID
+sudo ip -6 rule del pref VPN_PRIORITY_V6 iif lo lookup TABLE_ID
 # Repeat for each bypass priority logged for the corresponding family:
 sudo ip -4 rule del pref PRIORITY
 sudo ip -6 rule del pref PRIORITY
